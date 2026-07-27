@@ -451,6 +451,36 @@ async function step(name, fn) {
       );
     });
 
+    await step('app 開著時,主行程送來的檔案(拖到 Dock 圖示)會進暫存區並開起來', async () => {
+      const external = path.join(tmp, '外部筆記.md');
+      fs.writeFileSync(external, '# 外部筆記\n\n從 Dock 圖示丟進來的\n');
+      await app.evaluate(({ BrowserWindow }, p) => {
+        BrowserWindow.getAllWindows()[0].webContents.send('open-files', [p]);
+      }, external);
+      await win.waitForFunction((p) => window.__myob.state.file === p, external, { timeout: 5000 });
+      await win.waitForSelector('#staging-list .tree-item:has-text("外部筆記")');
+      assert.ok((await win.inputValue('#editor')).includes('從 Dock 圖示丟進來的'));
+    });
+
+    await step('冷啟動時帶著檔案路徑(Finder 開啟/指令列),開完 Vault 才開該檔', async () => {
+      const external = path.join(tmp, '冷啟動筆記.md');
+      fs.writeFileSync(external, '# 冷啟動筆記\n\n啟動參數帶進來的\n');
+      const app2 = await electron.launch({
+        args: [ROOT, external],
+        env: { ...process.env, MYOB_USER_DATA: path.join(tmp, 'userdata2'), MYOB_CLAUDE_DIR: claudeDir }
+      });
+      try {
+        const win2 = await app2.firstWindow();
+        await win2.waitForLoadState('domcontentloaded');
+        await win2.waitForFunction((p) => window.__myob && window.__myob.state.file === p, external, {
+          timeout: 5000
+        });
+        assert.ok((await win2.inputValue('#editor')).includes('啟動參數帶進來的'));
+      } finally {
+        await app2.close();
+      }
+    });
+
     console.log(`\n${passed} E2E steps passed ✅`);
   } catch (err) {
     console.error(`\n✗ E2E failed after ${passed} steps:\n`, err);

@@ -607,6 +607,19 @@ window.addEventListener('drop', (e) => {
   addStagedFiles(paths);
 });
 
+/* ---- 從 Dock 圖示 / Finder「打開方式」開檔 ---- */
+
+// 主行程送來的路徑:Vault 內的直接開,Vault 外的比照拖進視窗,先進暫存區。
+function openIncomingFiles(paths) {
+  const valid = (paths || []).filter(isMarkdownPath);
+  if (!valid.length) return;
+  const external = valid.filter((p) => !(state.vault && p.startsWith(state.vault + path.sep)));
+  if (external.length) addStagedFiles(external); // 會開啟 external[0]
+  if (!external.includes(valid[0])) openFile(valid[0]);
+}
+
+ipcRenderer.on('open-files', (_event, paths) => openIncomingFiles(paths));
+
 /* ---------------- file operations ---------------- */
 
 function uniquePath(dir, base, ext) {
@@ -1313,5 +1326,9 @@ if (lastVault && fs.existsSync(lastVault)) {
   if (lastFile && state.staged.includes(lastFile) && fs.existsSync(lastFile)) openFile(lastFile);
 }
 
+// 冷啟動時由 Dock / Finder / 指令列帶進來的檔案。等 Vault 還原完才開,
+// 免得被上次開著的檔案蓋掉。
+ipcRenderer.invoke('take-pending-files').then(openIncomingFiles);
+
 // Automation hook for test/e2e.js.
-window.__myob = { state, loadVault, openFile, setMode, refreshTree, openFind, closeFind, addStagedFiles, removeStaged };
+window.__myob = { state, loadVault, openFile, setMode, refreshTree, openFind, closeFind, addStagedFiles, removeStaged, openIncomingFiles };

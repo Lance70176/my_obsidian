@@ -16,6 +16,59 @@ if (process.env.MYOB_USER_DATA) {
   }
 }
 
+/* ---- 從外部開檔:拖到 Dock 圖示、Finder「打開方式」、指令列傳路徑 ---- */
+
+// 只認得 Markdown;其餘一律忽略,免得 Dock 圖示收下開不了的檔案。
+const isMarkdownFile = (p) => {
+  try {
+    return /\.(md|markdown|mdown|mkd)$/i.test(p) && fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+const markdownArgs = (argv) => argv.slice(1).filter(isMarkdownFile);
+
+// open-file 可能早在視窗(甚至 app ready)之前就送到,先排隊,等 renderer 開口要。
+let pendingFiles = [];
+let rendererReady = false;
+
+function deliverFiles(paths) {
+  const files = paths.filter(isMarkdownFile);
+  if (!files.length) return;
+  if (rendererReady && mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('open-files', files);
+  } else {
+    pendingFiles.push(...files);
+    // macOS 上視窗全關但 app 還在的情況:拖檔到 Dock 要能把視窗叫回來。
+    if (app.isReady() && (!mainWindow || mainWindow.isDestroyed())) createWindow();
+  }
+}
+
+// macOS 專屬:Dock 拖放與 LaunchServices 開檔都走這裡。必須在 app ready 前就掛好。
+app.on('open-file', (event, filePath) => {
+  event.preventDefault();
+  deliverFiles([filePath]);
+});
+
+ipcMain.handle('take-pending-files', () => {
+  rendererReady = true;
+  const files = pendingFiles;
+  pendingFiles = [];
+  return files;
+});
+
+// 第二次啟動(例如 `open -a MyObsidian note.md`)不開新視窗,把檔案交給現有視窗。
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', (_event, argv) => deliverFiles(markdownArgs(argv)));
+  deliverFiles(markdownArgs(process.argv));
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1320,

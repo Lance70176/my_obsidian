@@ -23,6 +23,13 @@ npm start
 - GFM 支援:表格、任務清單、刪除線;程式碼區塊由 highlight.js 上色
 - YAML frontmatter 自動隱藏(不會出現在預覽與匯出中)
 
+### 從 Finder 開檔
+- 把 `.md` 拖到 **Dock / Finder 裡的 App 圖示**上即可開啟;Finder 右鍵「打開方式」也找得到 MyObsidian
+- 也支援指令列:`open -a MyObsidian 筆記.md`、`MyObsidian 筆記.md`
+- Vault 內的檔案直接開;Vault 外的檔案比照拖進視窗,先進側欄暫存區(右鍵可複製進 Vault)
+- App 已經開著時不會另開一個實例,檔案會送進現有視窗
+- 註:檔案關聯寫在 `build/extend-info.plist`,打包時併進 `Info.plist`,**要用打包後的 App 才有作用**(`npm start` 的開發模式沒有)
+
 ### 雙向連結(Obsidian 風格)
 - `[[筆記名稱]]`、`[[筆記名稱|別名]]`、`[[資料夾/筆記]]`
 - 不存在的連結顯示為虛線,點擊即可建立該筆記
@@ -44,7 +51,8 @@ npm start
 ## 專案結構
 
 ```
-main.js            Electron 主程序(視窗與系統對話框)
+main.js            Electron 主程序(視窗、系統對話框、從 Finder / Dock 開檔)
+build/             打包用設定(extend-info.plist:Markdown 檔案關聯)
 lib/markdown.js    Markdown 渲染核心(App 預覽與匯出共用)
 lib/exporter.js    HTML 匯出(單檔自包含 / 整個 Vault)
 src/               App 介面(index.html / styles.css / renderer.js)

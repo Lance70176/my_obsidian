@@ -1,10 +1,16 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const { ipcRenderer, webUtils } = require('electron');
 const { createRenderer } = require('../lib/markdown');
 const { renderNoteHtml, exportVault, walkVault, buildNoteIndex } = require('../lib/exporter');
 const { syncToVault } = require('../lib/claude-sync');
+
+const IS_MAC = process.platform === 'darwin';
+// 各平台的檔案管理員與修飾鍵名稱不同,選單與提示文字共用這兩個常數。
+const REVEAL_LABEL = IS_MAC ? '在 Finder 顯示' : '在檔案總管顯示';
+const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -428,7 +434,7 @@ function showContextMenu(event, target) {
     entries.push(['⬇ 匯出成 PDF', () => exportNoteFlow(abs, 'pdf')]);
     entries.push(['⬇ 匯出成 Markdown', () => exportNoteFlow(abs, 'md')]);
   }
-  entries.push(['在 Finder 顯示', () => ipcRenderer.invoke('reveal-in-finder', path.join(state.vault, ...target.rel.split('/')))]);
+  entries.push([REVEAL_LABEL, () => ipcRenderer.invoke('reveal-in-finder', path.join(state.vault, ...target.rel.split('/')))]);
   showMenu(entries, event.clientX, event.clientY);
 }
 
@@ -543,7 +549,7 @@ function showStagedContextMenu(event, abs) {
   event.stopPropagation();
   const entries = [];
   if (state.vault) entries.push(['⬇ 複製到 Vault', () => copyStagedToVault(abs)]);
-  entries.push(['在 Finder 顯示', () => ipcRenderer.invoke('reveal-in-finder', abs)]);
+  entries.push([REVEAL_LABEL, () => ipcRenderer.invoke('reveal-in-finder', abs)]);
   entries.push(['---']);
   entries.push(['✕ 從暫存區移除', () => removeStaged(abs), 'danger']);
   showMenu(entries, event.clientX, event.clientY);
@@ -770,7 +776,8 @@ function previewRenderer() {
     resolveAsset: (href) => {
       if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//')) return href;
       const abs = path.resolve(mdDir, decodeURIComponent(href.split('#')[0].split('?')[0]));
-      return `file://${abs.split(path.sep).map(encodeURIComponent).join('/')}`;
+      // pathToFileURL 會處理各平台差異(Windows 的磁碟機代號與反斜線)與百分比編碼。
+      return pathToFileURL(abs).href;
     },
     rewriteLink: (href) => href
   });
@@ -1126,7 +1133,7 @@ async function exportVaultFlow() {
     await modal({
       title: '匯出完成',
       message: `已匯出 ${result.notes} 篇筆記、${result.assets} 個附件到:\n${outDir}`,
-      okLabel: '在 Finder 顯示'
+      okLabel: REVEAL_LABEL
     }).then((ok) => { if (ok) ipcRenderer.invoke('reveal-in-finder', path.join(outDir, indexFile)); });
   } catch (err) {
     modal({ title: '匯出失敗', message: String(err.message || err), okLabel: '知道了' });
@@ -1329,6 +1336,11 @@ if (lastVault && fs.existsSync(lastVault)) {
 // 冷啟動時由 Dock / Finder / 指令列帶進來的檔案。等 Vault 還原完才開,
 // 免得被上次開著的檔案蓋掉。
 ipcRenderer.invoke('take-pending-files').then(openIncomingFiles);
+
+// 快捷鍵本來就同時吃 metaKey 與 ctrlKey,非 macOS 只要把提示文字換成 Ctrl+。
+if (!IS_MAC) {
+  for (const el of document.querySelectorAll('[title]')) el.title = el.title.replace(/⌘/g, MOD_LABEL);
+}
 
 // Automation hook for test/e2e.js.
 window.__myob = { state, loadVault, openFile, setMode, refreshTree, openFind, closeFind, addStagedFiles, removeStaged, openIncomingFiles };

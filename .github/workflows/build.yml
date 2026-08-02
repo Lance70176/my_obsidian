@@ -1,0 +1,74 @@
+name: build
+
+# 手動按「Run workflow」就能出各平台安裝包;推 v* tag 則額外建立 Release。
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  package:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            script: package:win
+            name: MyObsidian-win32-x64
+          - os: macos-latest
+            script: package:universal
+            name: MyObsidian-darwin-universal
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run ${{ matrix.script }}
+      # 先自己壓 zip:直接上傳資料夾的話,macOS .app 的執行權限位元會掉。
+      - name: Zip build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = (Get-ChildItem dist -Directory)[0].FullName
+          Compress-Archive -Path "$dir\*" -DestinationPath "${{ matrix.name }}.zip"
+      - name: Zip build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          dir=$(ls -d dist/*/ | head -1)
+          ditto -c -k --keepParent "$dir" "${{ matrix.name }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" artifacts/*.zip --repo "$GITHUB_REPOSITORY" --generate-notes

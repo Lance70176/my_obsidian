@@ -4,7 +4,18 @@
 
 以 Electron 打造,所有筆記都是你磁碟上的純 `.md` 檔案,沒有任何鎖定格式。macOS 與 Windows 皆可執行。
 
-## 快速開始
+## 下載
+
+到 [Releases](https://github.com/Lance70176/my_obsidian/releases/latest) 下載對應平台的 zip:
+
+| 檔案 | 平台 | 安裝方式 |
+| --- | --- | --- |
+| `MyObsidian-darwin-universal.zip` | macOS(Intel / Apple Silicon 通用) | 解壓後把 `MyObsidian.app` 拖進 `/Applications` |
+| `MyObsidian-win32-x64.zip` | Windows 10 / 11(x64) | 解壓到任一資料夾,執行 `MyObsidian.exe`,免安裝 |
+
+兩個版本都沒有做程式碼簽章,首次開啟需要手動放行:macOS 在「系統設定 → 隱私權與安全性」按「仍要打開」,Windows 的 SmartScreen 警告選「其他資訊 → 仍要執行」。
+
+## 快速開始(從原始碼執行)
 
 ```bash
 npm install

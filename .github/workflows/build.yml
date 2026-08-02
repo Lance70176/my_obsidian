@@ -44,8 +44,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          # 不加 \*,讓 zip 內保有一層 MyObsidian-win32-x64 資料夾:
+          # 「解壓到此處」才不會把上百個檔案倒進當前目錄(macOS 那邊靠 --keepParent 達到同樣效果)。
           $dir = (Get-ChildItem dist -Directory)[0].FullName
-          Compress-Archive -Path "$dir\*" -DestinationPath "${{ matrix.name }}.zip"
+          Compress-Archive -Path "$dir" -DestinationPath "${{ matrix.name }}.zip"
       - name: Zip build (macOS)
         if: runner.os == 'macOS'
         run: |

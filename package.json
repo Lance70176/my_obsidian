@@ -6,6 +6,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "web": "./web/start.sh",
     "test": "node test/test-markdown.js && node test/test-claude-sync.js",
     "test:e2e": "node test/e2e.js",
     "clean:dist": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",

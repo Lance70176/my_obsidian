@@ -61,6 +61,21 @@ npm start
 - **匯出 HTML(單篇)**:產生一個完全自包含的 `.html` — CSS 內嵌、本地圖片轉 base64 內嵌、自動跟隨系統淺色 / 深色主題,單檔即可離線閱讀或傳給別人
 - **匯出 Vault(整庫)**:把所有筆記轉成靜態 HTML 網站 — 保留資料夾結構、`[[wikilink]]` 與 `.md` 連結自動改寫成 `.html`、附件一併複製、自動產生 `index.html` 總覽頁
 
+## 網頁版(手機 / 平板 / 其他電腦)
+
+在放著 Vault 的那台 Mac(例如 Mac mini)上跑一個小伺服器,用瀏覽器就能編輯同一份筆記——
+不必安裝任何東西,Vault 也只有一份,不用煩惱同步。
+
+```bash
+npm run web -- ~/Obsidian        # 前景試跑
+./web/install-launchd.sh --vault ~/Obsidian   # 開機自動啟動
+```
+
+啟動時會印出帶 token 的網址;建議走 **Tailscale**(`100.x.x.x` 那條),不必在路由器開 port。
+iOS Safari 可以「加入主畫面」,用起來跟原生 App 幾乎一樣。
+
+設定、驗證方式與跟 Mac App 的功能差異見 [web/README.md](web/README.md)。
+
 ## 打包
 
 ```bash
@@ -90,10 +105,17 @@ build/             打包設定與跨平台打包腳本(package.js、extend-info
 .github/workflows/ GitHub Actions:測試 + Windows / macOS 出包
 lib/markdown.js    Markdown 渲染核心(App 預覽與匯出共用)
 lib/exporter.js    HTML 匯出(單檔自包含 / 整個 Vault)
+lib/vault.js       Vault 檔案操作(Mac App 與網頁版伺服器共用)
+lib/note-index.js  [[wikilink]] 解析索引(Node 與瀏覽器共用)
 src/               App 介面(index.html / styles.css / renderer.js)
+src/api.js         Mac App 與網頁版的分界:同一組介面,兩種實作
+web/               網頁版伺服器與部署腳本(見 web/README.md)
 test/              渲染與匯出測試(npm test)
 SampleVault/       範例筆記庫
 ```
+
+`src/renderer.js` 兩邊共用一份:所有檔案存取都經過 `src/api.js`,
+Mac App 走本機 fs + IPC,網頁版走 HTTP 打到 `web/server.js`。
 
 ## 測試
 

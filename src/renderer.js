@@ -1,13 +1,12 @@
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { pathToFileURL } = require('url');
-const { ipcRenderer, webUtils } = require('electron');
-const { createRenderer } = require('../lib/markdown');
-const { renderNoteHtml, exportVault, walkVault, buildNoteIndex } = require('../lib/exporter');
-const { syncToVault } = require('../lib/claude-sync');
+// All filesystem and shell access goes through api.js, which is either the
+// Electron adapter (local fs + IPC) or the web adapter (HTTP to web/server.js
+// on the machine holding the vault). Absolute paths mean the same thing to
+// this file in both cases — see api.js for the virtual-root trick.
+const api = window.VaultAPI;
+const path = api.path;
+const { buildNoteIndex } = typeof require === 'function' ? require('../lib/note-index') : window.NoteIndex;
 
-const IS_MAC = process.platform === 'darwin';
+const IS_MAC = api.isMac;
 // 各平台的檔案管理員與修飾鍵名稱不同,選單與提示文字共用這兩個常數。
 const REVEAL_LABEL = IS_MAC ? '在 Finder 顯示' : '在檔案總管顯示';
 const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
@@ -46,7 +45,6 @@ const state = {
 
 let autosaveTimer = null;
 let previewTimer = null;
-let vaultWatcher = null;
 let watchTimer = null;
 
 /* ---------------- modal helpers ---------------- */
@@ -98,45 +96,47 @@ const confirmModal = (title, message) => modal({ title, message, okLabel: '刪�
 
 /* ---------------- vault / file tree ---------------- */
 
+// On the web the server owns the vault, so there is nothing to pick.
+let vaultLabel = null;
+
 function openVaultDialog() {
-  ipcRenderer.invoke('choose-vault').then((dir) => { if (dir) loadVault(dir); });
+  api.chooseVault().then((dir) => { if (dir) loadVault(dir); });
 }
 
-function loadVault(dir) {
-  if (!fs.existsSync(dir)) return;
+async function loadVault(dir) {
+  if (!(await api.exists(dir))) return;
+  api.setVault(dir);
   state.vault = dir;
   localStorage.setItem('lastVault', dir);
-  els.vaultName.textContent = path.basename(dir);
-  document.title = `MyObsidian — ${path.basename(dir)}`;
-  refreshTree();
+  const label = vaultLabel || path.basename(dir);
+  els.vaultName.textContent = label;
+  document.title = `MyObsidian — ${label}`;
+  await refreshTree();
   watchVault(dir);
   syncClaudeMemory(true);
   const lastFile = localStorage.getItem('lastFile');
   const known = lastFile && (lastFile.startsWith(dir + path.sep) || state.staged.includes(lastFile));
-  if (known && fs.existsSync(lastFile)) {
-    openFile(lastFile);
+  if (known && await api.exists(lastFile)) {
+    await openFile(lastFile);
   } else {
     showEmpty(false);
   }
 }
 
-function refreshTree() {
-  const { notes } = walkVault(state.vault, null);
-  state.resolveNote = buildNoteIndex(notes);
-  state.mtimes = new Map();
-  state.ctimes = new Map();
-  for (const rel of notes) {
-    try {
-      const st = fs.statSync(path.join(state.vault, ...rel.split('/')));
-      state.mtimes.set(rel, st.mtimeMs);
-      state.ctimes.set(rel, st.birthtimeMs || st.ctimeMs);
-    } catch {
-      state.mtimes.set(rel, 0);
-      state.ctimes.set(rel, 0);
-    }
-  }
-  renderTree(notes);
+// api.list() hands back the note set and the timestamps the sidebar sorts by
+// in one call, so the tree never stats files itself.
+function applyNotes(notes) {
+  const rels = notes.map((n) => n.rel);
+  state.resolveNote = buildNoteIndex(rels);
+  state.mtimes = new Map(notes.map((n) => [n.rel, n.mtime]));
+  state.ctimes = new Map(notes.map((n) => [n.rel, n.ctime]));
+  renderTree(rels);
   schedulePreview();
+}
+
+async function refreshTree() {
+  if (!state.vault) return;
+  applyNotes(await api.list());
 }
 
 // Snapshot of the current note set — used to tell an added/removed/renamed
@@ -150,23 +150,17 @@ function noteSetKey(notes) {
 // recursive watch fires a burst of events, so debounce; and only re-render
 // when the note *set* actually changed, to avoid churn on every autosave.
 function watchVault(dir) {
-  if (vaultWatcher) {
-    vaultWatcher.close();
-    vaultWatcher = null;
-  }
-  try {
-    vaultWatcher = fs.watch(dir, { recursive: true }, () => {
-      clearTimeout(watchTimer);
-      watchTimer = setTimeout(() => {
-        if (!state.vault) return;
-        try {
-          const before = noteSetKey([...state.mtimes.keys()]);
-          const { notes } = walkVault(state.vault, null);
-          if (noteSetKey(notes) !== before) refreshTree();
-        } catch { /* vault may be mid-move; ignore and wait for the next event */ }
-      }, 300);
-    });
-  } catch { /* recursive watch unsupported or dir unreadable — skip live refresh */ }
+  api.watch(dir, () => {
+    clearTimeout(watchTimer);
+    watchTimer = setTimeout(async () => {
+      if (!state.vault) return;
+      try {
+        const before = noteSetKey([...state.mtimes.keys()]);
+        const notes = await api.list();
+        if (noteSetKey(notes.map((n) => n.rel)) !== before) applyNotes(notes);
+      } catch { /* vault may be mid-move; ignore and wait for the next event */ }
+    }, 300);
+  });
 }
 
 /* ---- 檔案排序 ---- */
@@ -434,7 +428,9 @@ function showContextMenu(event, target) {
     entries.push(['⬇ 匯出成 PDF', () => exportNoteFlow(abs, 'pdf')]);
     entries.push(['⬇ 匯出成 Markdown', () => exportNoteFlow(abs, 'md')]);
   }
-  entries.push([REVEAL_LABEL, () => ipcRenderer.invoke('reveal-in-finder', path.join(state.vault, ...target.rel.split('/')))]);
+  if (api.features.reveal) {
+    entries.push([REVEAL_LABEL, () => api.reveal(path.join(state.vault, ...target.rel.split('/')))]);
+  }
   showMenu(entries, event.clientX, event.clientY);
 }
 
@@ -451,17 +447,17 @@ function saveStaged() {
   localStorage.setItem('stagedFiles', JSON.stringify(state.staged));
 }
 
-function isMarkdownPath(p) {
-  try {
-    return /\.(md|markdown)$/i.test(p) && fs.statSync(p).isFile();
-  } catch {
-    return false;
-  }
+const isMarkdownPath = (p) => api.isMarkdownFile(p);
+
+async function filterMarkdown(paths) {
+  const out = [];
+  for (const p of paths) if (await isMarkdownPath(p)) out.push(p);
+  return out;
 }
 
 // 回傳實際新增的數量;不論新舊,開啟第一個拖入的檔案。
-function addStagedFiles(paths) {
-  const valid = paths.filter(isMarkdownPath);
+async function addStagedFiles(paths) {
+  const valid = await filterMarkdown(paths);
   let added = 0;
   for (const p of valid) {
     if (!state.staged.includes(p)) {
@@ -470,8 +466,8 @@ function addStagedFiles(paths) {
     }
   }
   if (added) saveStaged();
-  renderStaging();
-  if (valid.length) openFile(valid[0]);
+  await renderStaging();
+  if (valid.length) await openFile(valid[0]);
   return added;
 }
 
@@ -487,9 +483,10 @@ function removeStaged(abs) {
 
 let stagedDragIdx = null;
 
-function renderStaging() {
+async function renderStaging() {
   // 原始檔已被移走/刪除的項目直接剔除
-  const existing = state.staged.filter((p) => fs.existsSync(p));
+  const existing = [];
+  for (const p of state.staged) if (await api.exists(p)) existing.push(p);
   if (existing.length !== state.staged.length) {
     state.staged = existing;
     saveStaged();
@@ -549,7 +546,7 @@ function showStagedContextMenu(event, abs) {
   event.stopPropagation();
   const entries = [];
   if (state.vault) entries.push(['⬇ 複製到 Vault', () => copyStagedToVault(abs)]);
-  entries.push([REVEAL_LABEL, () => ipcRenderer.invoke('reveal-in-finder', abs)]);
+  if (api.features.reveal) entries.push([REVEAL_LABEL, () => api.reveal(abs)]);
   entries.push(['---']);
   entries.push(['✕ 從暫存區移除', () => removeStaged(abs), 'danger']);
   showMenu(entries, event.clientX, event.clientY);
@@ -557,26 +554,28 @@ function showStagedContextMenu(event, abs) {
 
 // 複製到 Vault 根目錄(同名自動加序號);複製完成後暫存項目功成身退,
 // 改開 Vault 內的副本,原始檔保留在原處不動。
-function copyStagedToVault(abs) {
+async function copyStagedToVault(abs) {
   if (!state.vault) return;
-  if (!fs.existsSync(abs)) return renderStaging();
-  const dest = uniquePath(state.vault, path.basename(abs).replace(/\.(md|markdown)$/i, ''), '.md');
+  if (!(await api.exists(abs))) return renderStaging();
+  let dest;
   try {
-    fs.copyFileSync(abs, dest);
+    dest = await api.copyIntoVault(abs);
   } catch (err) {
     return modal({ title: '複製失敗', message: String(err.message || err), okLabel: '知道了' });
   }
   state.staged = state.staged.filter((p) => p !== abs);
   saveStaged();
-  renderStaging();
-  refreshTree();
-  openFile(dest);
+  await renderStaging();
+  await refreshTree();
+  await openFile(dest);
   els.statusSave.textContent = `✓ 已複製到 Vault:${path.basename(dest)}`;
 }
 
 /* ---- 拖檔進視窗 ---- */
 
-const isFileDrag = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+// Only the desktop shell can turn a dropped File into a path it can reopen,
+// so the whole drop affordance is off on the web.
+const isFileDrag = (e) => api.features.staging && e.dataTransfer && [...e.dataTransfer.types].includes('Files');
 let dragDepth = 0;
 
 window.addEventListener('dragenter', (e) => {
@@ -595,18 +594,14 @@ window.addEventListener('dragleave', (e) => {
 window.addEventListener('dragover', (e) => {
   if (isFileDrag(e)) e.preventDefault();
 });
-window.addEventListener('drop', (e) => {
+window.addEventListener('drop', async (e) => {
   // 側欄內部排序等非檔案拖放:擋掉預設行為(例如把路徑文字插進編輯器)就好
   if (!isFileDrag(e)) return e.preventDefault();
   e.preventDefault();
   dragDepth = 0;
   $('drop-overlay').hidden = true;
-  const paths = [...e.dataTransfer.files]
-    .map((f) => {
-      try { return webUtils.getPathForFile(f); } catch { return f.path || ''; }
-    })
-    .filter(Boolean);
-  if (!paths.some(isMarkdownPath)) {
+  const paths = [...e.dataTransfer.files].map((f) => api.filePathOf(f)).filter(Boolean);
+  if (!(await filterMarkdown(paths)).length) {
     els.statusSave.textContent = '只支援拖入 .md / .markdown 檔案';
     return;
   }
@@ -616,48 +611,45 @@ window.addEventListener('drop', (e) => {
 /* ---- 從 Dock 圖示 / Finder「打開方式」開檔 ---- */
 
 // 主行程送來的路徑:Vault 內的直接開,Vault 外的比照拖進視窗,先進暫存區。
-function openIncomingFiles(paths) {
-  const valid = (paths || []).filter(isMarkdownPath);
+async function openIncomingFiles(paths) {
+  const valid = await filterMarkdown(paths || []);
   if (!valid.length) return;
   const external = valid.filter((p) => !(state.vault && p.startsWith(state.vault + path.sep)));
-  if (external.length) addStagedFiles(external); // 會開啟 external[0]
-  if (!external.includes(valid[0])) openFile(valid[0]);
+  if (external.length) await addStagedFiles(external); // 會開啟 external[0]
+  if (!external.includes(valid[0])) await openFile(valid[0]);
 }
 
-ipcRenderer.on('open-files', (_event, paths) => openIncomingFiles(paths));
+api.onOpenFiles(openIncomingFiles);
 
 /* ---------------- file operations ---------------- */
 
-function uniquePath(dir, base, ext) {
-  let candidate = path.join(dir, base + ext);
-  for (let i = 2; fs.existsSync(candidate); i++) candidate = path.join(dir, `${base} ${i}${ext}`);
-  return candidate;
-}
-
+// Naming, collision handling and the "stay inside the vault" check all live
+// behind the API now, so both shells enforce them identically.
 async function createNote(folderRel = '') {
   if (!state.vault) return;
   const name = await promptModal('新筆記名稱', '未命名筆記');
   if (!name) return;
-  const dir = path.join(state.vault, ...folderRel.split('/').filter(Boolean));
-  // The name may contain "/" (create in a subfolder); keep the result inside the vault.
-  const file = uniquePath(dir, name.replace(/\.md$/i, ''), '.md');
-  if (!path.resolve(file).startsWith(path.resolve(state.vault) + path.sep)) {
-    return modal({ title: '無法建立', message: '筆記必須位於 Vault 資料夾內。', okLabel: '知道了' });
+  let file;
+  try {
+    file = await api.createNote(folderRel, name);
+  } catch (err) {
+    return modal({ title: '無法建立', message: String(err.message || err), okLabel: '知道了' });
   }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `# ${path.basename(file, '.md')}\n\n`);
-  refreshTree();
-  openFile(file);
+  await refreshTree();
+  await openFile(file);
 }
 
 async function createFolder(folderRel = '') {
   if (!state.vault) return;
   const name = await promptModal('新資料夾名稱', '新資料夾');
   if (!name) return;
-  const dir = path.join(state.vault, ...folderRel.split('/').filter(Boolean), name);
-  fs.mkdirSync(dir, { recursive: true });
+  try {
+    await api.createFolder(folderRel, name);
+  } catch (err) {
+    return modal({ title: '無法建立', message: String(err.message || err), okLabel: '知道了' });
+  }
   state.expanded.add([...folderRel.split('/').filter(Boolean), name].join('/'));
-  refreshTree();
+  await refreshTree();
 }
 
 async function renameEntry(target) {
@@ -665,9 +657,12 @@ async function renameEntry(target) {
   const oldName = target.rel.split('/').pop();
   const name = await promptModal('重新命名', oldName);
   if (!name || name === oldName) return;
-  const newAbs = path.join(path.dirname(oldAbs), target.type === 'file' && !/\.(md|markdown)$/i.test(name) ? `${name}.md` : name);
-  if (fs.existsSync(newAbs)) return modal({ title: '重新命名失敗', message: '同名檔案已存在。', okLabel: '知道了' });
-  fs.renameSync(oldAbs, newAbs);
+  let newAbs;
+  try {
+    newAbs = await api.rename(target.rel, name, target.type);
+  } catch (err) {
+    return modal({ title: '重新命名失敗', message: String(err.message || err), okLabel: '知道了' });
+  }
   if (state.file === oldAbs) {
     state.file = newAbs;
     localStorage.setItem('lastFile', newAbs);
@@ -675,31 +670,42 @@ async function renameEntry(target) {
     state.file = path.join(newAbs, path.relative(oldAbs, state.file));
     localStorage.setItem('lastFile', state.file);
   }
-  refreshTree();
+  await refreshTree();
   updateStatus();
 }
 
 async function deleteEntry(target) {
   const abs = path.join(state.vault, ...target.rel.split('/'));
-  const ok = await confirmModal('刪除', `確定要刪除「${target.rel}」嗎?將移至垃圾桶。`);
+  const ok = await confirmModal('刪除', `確定要刪除「${target.rel}」嗎?${api.trashLabel}`);
   if (!ok) return;
-  await ipcRenderer.invoke('trash-item', abs);
+  try {
+    await api.remove(target.rel);
+  } catch (err) {
+    return modal({ title: '刪除失敗', message: String(err.message || err), okLabel: '知道了' });
+  }
   if (state.file === abs || (state.file && state.file.startsWith(abs + path.sep))) {
     state.file = null;
     showEmpty(false);
   }
-  refreshTree();
+  await refreshTree();
 }
 
 /* ---------------- open / save ---------------- */
 
-function openFile(absPath) {
-  flushSave();
-  if (!fs.existsSync(absPath)) return;
+async function openFile(absPath) {
+  await flushSave();
+  // Read straight away and treat a failure as "gone" — one round trip rather
+  // than an exists() followed by a read().
+  let content;
+  try {
+    content = await api.read(absPath);
+  } catch {
+    return;
+  }
   state.file = absPath;
   state.dirty = false;
   localStorage.setItem('lastFile', absPath);
-  els.editor.value = fs.readFileSync(absPath, 'utf8');
+  els.editor.value = content;
   showEmpty(true);
   renderPreview();
   updateStatus();
@@ -735,22 +741,32 @@ function showEmpty(hasFile) {
   }
 }
 
-function saveFile() {
+async function saveFile() {
   if (!state.file || !state.dirty) return;
-  fs.writeFileSync(state.file, els.editor.value);
+  const target = state.file;
+  const content = els.editor.value;
+  try {
+    await api.write(target, content);
+  } catch (err) {
+    els.statusSave.textContent = `⚠ 儲存失敗:${err.message || err}`;
+    els.statusSave.className = 'dirty';
+    return;
+  }
+  // 存檔期間又打了字、或換了檔案,就別把 dirty 清掉
+  if (state.file !== target || els.editor.value !== content) return;
   state.dirty = false;
   updateStatus();
   // 依修改時間排序時,存檔後讓樹狀順序即時反映(暫存的外部檔不在樹裡)
   if (state.sort.startsWith('mtime') && fileInVault()) {
     const rel = path.relative(state.vault, state.file).split(path.sep).join('/');
     state.mtimes.set(rel, Date.now());
-    refreshTree();
+    await refreshTree();
   }
 }
 
-function flushSave() {
+async function flushSave() {
   clearTimeout(autosaveTimer);
-  saveFile();
+  await saveFile();
 }
 
 function updateStatus() {
@@ -766,26 +782,22 @@ function updateStatus() {
 
 /* ---------------- preview ---------------- */
 
-function previewRenderer() {
-  const mdDir = path.dirname(state.file);
-  return createRenderer({
-    resolveWikilink: (target) => {
-      const found = state.resolveNote(target);
-      return { href: '#', exists: !!found };
-    },
-    resolveAsset: (href) => {
-      if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//')) return href;
-      const abs = path.resolve(mdDir, decodeURIComponent(href.split('#')[0].split('?')[0]));
-      // pathToFileURL 會處理各平台差異(Windows 的磁碟機代號與反斜線)與百分比編碼。
-      return pathToFileURL(abs).href;
-    },
-    rewriteLink: (href) => href
-  });
-}
-
-function renderPreview() {
+// Markdown is rendered by api.renderMarkdown — locally under Electron, by the
+// server on the web. Either way it is async, so a render that lands after the
+// buffer moved on is discarded rather than clobbering newer content.
+async function renderPreview() {
   if (!state.file) return;
-  els.preview.innerHTML = previewRenderer().renderBody(els.editor.value);
+  const target = state.file;
+  const text = els.editor.value;
+  let html;
+  try {
+    html = await api.renderMarkdown(target, text, state.resolveNote);
+  } catch (err) {
+    els.preview.innerHTML = `<p class="preview-error">預覽失敗:${escapeHtml(String(err.message || err))}</p>`;
+    return;
+  }
+  if (state.file !== target || els.editor.value !== text) return;
+  els.preview.innerHTML = html;
   const done = renderMermaidBlocks(els.preview, { theme: state.theme === 'light' ? 'default' : 'dark' });
   // 預覽重繪會失效舊的 highlight Range,重新計算(mermaid 置換完再補一次)
   if (find.open) {
@@ -813,6 +825,15 @@ function parseMermaidSvg(svg) {
   return root;
 }
 
+// btoa() only takes latin-1, and Node's Buffer is not there in the browser —
+// go through UTF-8 bytes so CJK labels survive the data URI.
+function base64Utf8(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
 let mermaidSeq = 0;
 
 // Replace .mermaid-block placeholders (lib/markdown.js) with rendered SVG, or
@@ -834,7 +855,7 @@ async function renderMermaidBlocks(root, { theme = 'default', asImage = false, m
       if (asImage) {
         // XMLSerializer 會輸出合法 XML(自動閉合 <br> 等),data URI 才能被 <img> 解析。
         const xml = new XMLSerializer().serializeToString(svgEl);
-        const uri = `data:image/svg+xml;base64,${Buffer.from(xml).toString('base64')}`;
+        const uri = `data:image/svg+xml;base64,${base64Utf8(xml)}`;
         const style = maxHeightMm ? ` style="max-height:${maxHeightMm}mm"` : '';
         block.innerHTML = `<img src="${uri}" alt="mermaid 圖表"${style}>`;
       } else {
@@ -874,19 +895,17 @@ els.preview.addEventListener('click', async (e) => {
     if (!state.vault) return;
     const ok = await modal({ title: '建立筆記', message: `「${wikiTarget}」不存在,要建立它嗎?`, okLabel: '建立' });
     if (ok) {
-      const file = path.join(state.vault, `${wikiTarget}.md`);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, `# ${wikiTarget}\n\n`);
-      refreshTree();
-      openFile(file);
+      const file = await api.createNote('', wikiTarget);
+      await refreshTree();
+      await openFile(file);
     }
     return;
   }
   const href = a.getAttribute('href') || '';
-  if (/^https?:/i.test(href)) return ipcRenderer.invoke('open-external', href);
+  if (/^https?:/i.test(href)) return api.openExternal(href);
   if (/\.(md|markdown)(#|$)/i.test(href)) {
     const abs = path.resolve(path.dirname(state.file), decodeURIComponent(href.split('#')[0]));
-    if (fs.existsSync(abs)) openFile(abs);
+    if (await api.exists(abs)) openFile(abs);
   }
 });
 
@@ -1086,33 +1105,24 @@ const EXPORT_FORMATS = {
 
 async function exportNoteFlow(mdPath, format = 'html') {
   if (!mdPath) return;
-  flushSave();
+  await flushSave();
   const fmt = EXPORT_FORMATS[format];
   const defaultName = path.basename(mdPath).replace(/\.(md|markdown)$/i, fmt.ext);
-  const outPath = await ipcRenderer.invoke('choose-save-file', {
-    title: `匯出為 ${fmt.label}`,
-    defaultName,
-    filters: fmt.filters
-  });
-  if (!outPath) return;
+  const save = (content, mime) => api.saveAs({ title: `匯出為 ${fmt.label}`, defaultName, filters: fmt.filters, content, mime });
   try {
+    let outPath;
     if (format === 'md') {
-      if (path.resolve(outPath) !== path.resolve(mdPath)) fs.copyFileSync(mdPath, outPath);
+      outPath = await save(await api.readNoteRaw(mdPath), 'text/markdown;charset=utf-8');
     } else if (format === 'pdf') {
-      // PDF 由主行程隱藏視窗載入淺色版 HTML 再列印,圖片已內嵌所以暫存檔可即刪。
-      // mermaid 圖限制在單頁高度內,讓整張圖完整可見。
-      const html = await embedMermaidInHtml(renderNoteHtml(mdPath, { dark: false }), 240);
-      const tmpHtml = path.join(os.tmpdir(), `myob-pdf-${Date.now()}.html`);
-      fs.writeFileSync(tmpHtml, html);
-      try {
-        await ipcRenderer.invoke('export-pdf', { htmlPath: tmpHtml, outPath });
-      } finally {
-        fs.rmSync(tmpHtml, { force: true });
-      }
+      // 淺色版 HTML,圖片已內嵌;mermaid 圖限制在單頁高度內,讓整張圖完整可見。
+      // 桌機版交給主行程的隱藏視窗列印,網頁版交給瀏覽器的「另存 PDF」。
+      const html = await embedMermaidInHtml(await api.renderNoteHtml(mdPath, { dark: false }), 240);
+      outPath = await api.saveAsPdf({ defaultName, html });
     } else {
-      fs.writeFileSync(outPath, await embedMermaidInHtml(renderNoteHtml(mdPath)));
+      const html = await embedMermaidInHtml(await api.renderNoteHtml(mdPath));
+      outPath = await save(html, 'text/html;charset=utf-8');
     }
-    ipcRenderer.invoke('reveal-in-finder', outPath);
+    if (outPath) api.reveal(outPath);
   } catch (err) {
     modal({ title: '匯出失敗', message: String(err.message || err), okLabel: '知道了' });
   }
@@ -1120,40 +1130,20 @@ async function exportNoteFlow(mdPath, format = 'html') {
 
 async function exportVaultFlow() {
   if (!state.vault) return;
-  flushSave();
-  const outDir = await ipcRenderer.invoke('choose-export-dir');
-  if (!outDir) return;
-  if (path.resolve(outDir) === path.resolve(state.vault)) {
-    return modal({ title: '匯出失敗', message: '匯出目的地不能是 Vault 本身,請選擇其他資料夾。', okLabel: '知道了' });
-  }
+  await flushSave();
   try {
-    const result = exportVault(state.vault, outDir);
-    await embedMermaidInVaultSite(outDir);
-    const indexFile = fs.existsSync(path.join(outDir, 'index.html')) ? 'index.html' : '_toc.html';
-    await modal({
+    const result = await api.exportVaultInteractive({ embedMermaid: (html) => embedMermaidInHtml(html) });
+    if (!result) return;
+    const lines = [`已匯出 ${result.notes} 篇筆記、${result.assets} 個附件到:\n${result.location}`];
+    if (result.note) lines.push(result.note);
+    const ok = await modal({
       title: '匯出完成',
-      message: `已匯出 ${result.notes} 篇筆記、${result.assets} 個附件到:\n${outDir}`,
-      okLabel: REVEAL_LABEL
-    }).then((ok) => { if (ok) ipcRenderer.invoke('reveal-in-finder', path.join(outDir, indexFile)); });
+      message: lines.join('\n\n'),
+      okLabel: result.indexPath ? REVEAL_LABEL : '知道了'
+    });
+    if (ok && result.indexPath) api.reveal(result.indexPath);
   } catch (err) {
     modal({ title: '匯出失敗', message: String(err.message || err), okLabel: '知道了' });
-  }
-}
-
-// Vault 匯出後,把靜態網站裡每頁的 mermaid 佔位符渲染成內嵌圖。
-async function embedMermaidInVaultSite(outDir) {
-  const htmlFiles = [];
-  (function walk(dir) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(abs);
-      else if (/\.html$/i.test(entry.name)) htmlFiles.push(abs);
-    }
-  })(outDir);
-  for (const file of htmlFiles) {
-    const html = fs.readFileSync(file, 'utf8');
-    if (!html.includes('mermaid-block')) continue;
-    fs.writeFileSync(file, await embedMermaidInHtml(html));
   }
 }
 
@@ -1163,20 +1153,18 @@ async function embedMermaidInVaultSite(outDir) {
 // Claude 記憶/<host>/總記憶.md plus one note per project group. Manual click
 // always syncs and opens 總記憶; the automatic pass on vault load only
 // refreshes if the folder already exists (opt-in).
-function syncClaudeMemory(auto = false) {
+async function syncClaudeMemory(auto = false) {
   if (!state.vault) return;
-  const baseDir = path.join(state.vault, 'Claude 記憶');
-  if (auto && !fs.existsSync(baseDir)) return;
   try {
-    const result = syncToVault(state.vault);
-    refreshTree();
-    if (!auto) {
-      state.expanded.add('Claude 記憶');
-      state.expanded.add(`Claude 記憶/${os.hostname().replace(/\.local$/i, '')}`);
-      refreshTree();
-      openFile(result.mainNote);
-      els.statusSave.textContent = `✓ 已同步 ${result.groups} 類、${result.projects} 個專案、${result.entries} 則記憶`;
-    }
+    // null means the automatic pass found no existing folder to refresh.
+    const result = await api.claudeSync(auto);
+    if (!result) return;
+    if (auto) return refreshTree();
+    state.expanded.add('Claude 記憶');
+    state.expanded.add(`Claude 記憶/${result.host}`);
+    await refreshTree();
+    await openFile(result.mainNote);
+    els.statusSave.textContent = `✓ 已同步 ${result.groups} 類、${result.projects} 個專案、${result.entries} 則記憶`;
   } catch (err) {
     if (!auto) modal({ title: 'Claude 記憶同步失敗', message: String(err.message || err), okLabel: '知道了' });
   }
@@ -1313,7 +1301,13 @@ $('sidebar-resizer').addEventListener('mousedown', (e) => {
   window.addEventListener('mouseup', up);
 });
 
-window.addEventListener('beforeunload', flushSave);
+// beforeunload cannot await, so the pending buffer goes out through a write
+// that finishes without us — a sync fs write on the desktop, sendBeacon on
+// the web.
+window.addEventListener('beforeunload', () => {
+  clearTimeout(autosaveTimer);
+  if (state.file && state.dirty) api.writeOnUnload(state.file, els.editor.value);
+});
 
 /* ---------------- startup ---------------- */
 
@@ -1323,19 +1317,29 @@ setTheme(state.theme);
 setMode(state.mode);
 showEmpty(false);
 updateCollapseBtn();
-renderStaging();
-const lastVault = localStorage.getItem('lastVault');
-if (lastVault && fs.existsSync(lastVault)) {
-  loadVault(lastVault);
-} else {
-  // 沒有 Vault 也能繼續看上次開著的暫存檔
-  const lastFile = localStorage.getItem('lastFile');
-  if (lastFile && state.staged.includes(lastFile) && fs.existsSync(lastFile)) openFile(lastFile);
+
+// 網頁版的 Vault 由伺服器決定,也沒有本機路徑可以拖檔進暫存區
+if (!api.features.chooseVault) {
+  for (const id of ['btn-open-vault', 'btn-open-vault-2']) $(id).hidden = true;
+  $('empty-state').querySelector('p').textContent = '從左側選一篇筆記開始編輯。';
 }
 
-// 冷啟動時由 Dock / Finder / 指令列帶進來的檔案。等 Vault 還原完才開,
-// 免得被上次開著的檔案蓋掉。
-ipcRenderer.invoke('take-pending-files').then(openIncomingFiles);
+(async function start() {
+  await renderStaging();
+  const info = await api.init();
+  vaultLabel = info.name || null;
+  const lastVault = info.vault || localStorage.getItem('lastVault');
+  if (lastVault && await api.exists(lastVault)) {
+    await loadVault(lastVault);
+  } else {
+    // 沒有 Vault 也能繼續看上次開著的暫存檔
+    const lastFile = localStorage.getItem('lastFile');
+    if (lastFile && state.staged.includes(lastFile) && await api.exists(lastFile)) await openFile(lastFile);
+  }
+  // 冷啟動時由 Dock / Finder / 指令列帶進來的檔案。等 Vault 還原完才開,
+  // 免得被上次開著的檔案蓋掉。
+  await openIncomingFiles(await api.takePendingFiles());
+})();
 
 // 快捷鍵本來就同時吃 metaKey 與 ctrlKey,非 macOS 只要把提示文字換成 Ctrl+。
 if (!IS_MAC) {
